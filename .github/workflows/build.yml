@@ -327,8 +327,8 @@ jobs:
                   extra = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
                   extra.addView(TextView(this).apply { textSize = 11f; setTextColor(0xFF8AA093.toInt()) })
                   val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-                  row.addView(Button(this).apply { text = "▲"; setOnClickListener { top = (top - 0.02f).coerceAtLeast(0f); render() } })
-                  row.addView(Button(this).apply { text = "▼"; setOnClickListener { top = (top + 0.02f).coerceAtMost(0.9f); render() } })
+                  row.addView(Button(this).apply { text = "▲"; setOnClickListener { this@OverlayService.top = (this@OverlayService.top - 0.02f).coerceAtLeast(0f); render() } })
+                  row.addView(Button(this).apply { text = "▼"; setOnClickListener { this@OverlayService.top = (this@OverlayService.top + 0.02f).coerceAtMost(0.9f); render() } })
                   row.addView(Button(this).apply { text = "＋"; setOnClickListener { hgt = (hgt + 0.02f).coerceAtMost(0.4f); render() } })
                   row.addView(Button(this).apply { text = "－"; setOnClickListener { hgt = (hgt - 0.02f).coerceAtLeast(0.03f); render() } })
                   row.addView(Button(this).apply { text = "✕"; setOnClickListener { stopSelf() } })
