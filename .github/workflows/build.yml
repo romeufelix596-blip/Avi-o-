@@ -1,0 +1,375 @@
+name: Build APK
+on: [workflow_dispatch, push]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Criar projeto
+        run: |
+          mkdir -p $(dirname settings.gradle.kts)
+          cat > settings.gradle.kts <<'XRAYEOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "XRayPredictor"
+          include(":app")
+          XRAYEOF
+          mkdir -p $(dirname build.gradle.kts)
+          cat > build.gradle.kts <<'XRAYEOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          XRAYEOF
+          mkdir -p $(dirname gradle.properties)
+          cat > gradle.properties <<'XRAYEOF'
+          android.useAndroidX=true
+          XRAYEOF
+          mkdir -p $(dirname app/build.gradle.kts)
+          cat > app/build.gradle.kts <<'XRAYEOF'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.xray.predictor"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.xray.predictor"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("com.google.mlkit:text-recognition:16.0.0") }
+          XRAYEOF
+          mkdir -p $(dirname app/src/main/AndroidManifest.xml)
+          cat > app/src/main/AndroidManifest.xml <<'XRAYEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <application android:label="X-RAY Preditor" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".OverlayService" android:exported="false" android:foregroundServiceType="mediaProjection"/>
+              </application>
+          </manifest>
+          XRAYEOF
+          mkdir -p $(dirname app/src/main/java/com/xray/predictor/Engine.kt)
+          cat > app/src/main/java/com/xray/predictor/Engine.kt <<'XRAYEOF'
+          package com.xray.predictor
+
+          import kotlin.math.abs
+          import kotlin.math.exp
+          import kotlin.math.max
+          import kotlin.math.min
+
+          data class Pred(val p: Double, val m: DoubleArray, val co: Double, val ev: Double, val go: Boolean, val force: Int)
+
+          class Engine {
+              companion object {
+                  const val B = 0.485
+                  val G = doubleArrayOf(1.2, 1.3, 1.5, 1.7, 2.0, 2.5, 3.0, 4.0, 5.0)
+              }
+              val h = ArrayList<Double>()
+              private val t = HashMap<Int, IntArray>()
+              private val sk = Array(8) { intArrayOf(1, 1) }
+              val w = doubleArrayOf(.25, .25, .25, .25)
+              private var e = B
+              private var miss = 0
+
+              private fun st(m: Double) = if (m < 2) 0 else if (m < 10) 1 else 2
+              private fun hit(m: Double) = if (m >= 2) 1.0 else 0.0
+              private fun streak(): Int { var k = 0; var i = h.size - 1; while (i >= 0 && h[i] < 2 && k < 7) { k++; i-- }; return k }
+              private fun key(): Int? { val n = h.size; return if (n < 2) null else st(h[n - 2]) * 3 + st(h[n - 1]) }
+
+              private fun ms(): DoubleArray {
+                  val r = key()?.let { t[it] } ?: intArrayOf(1, 1, 1)
+                  val c = sk[streak()]
+                  val w10 = h.takeLast(10)
+                  return doubleArrayOf(
+                      (r[1] + r[2]).toDouble() / (r[0] + r[1] + r[2]),
+                      c[1].toDouble() / (c[0] + c[1]),
+                      if (w10.isEmpty()) B else w10.count { it >= 2 }.toDouble() / w10.size,
+                      e
+                  )
+              }
+
+              fun pred(): Pred? {
+                  val n = h.size
+                  if (n < 4) return null
+                  val m = ms()
+                  var ens = 0.0
+                  for (i in 0..3) ens += m[i] * w[i]
+                  val lam = min(1.0, n / 60.0) * .8
+                  val p = lam * ens + (1 - lam) * B
+                  val f = p / B
+                  val rec = h.takeLast(80)
+                  var bt = 0.0; var bev = -1.0
+                  for (tt in G) {
+                      val se = rec.count { it >= tt }.toDouble() / rec.size
+                      val s = .5 * se + .5 * min(1.0, .97 / tt * f)
+                      val ev = tt * s
+                      if (ev > bev) { bev = ev; bt = tt }
+                  }
+                  val force = min(100.0, Math.round(abs(p - B) / B * 200 + max(0.0, bev - 1) * 300).toDouble()).toInt()
+                  return Pred(p, m, bt, bev, bev > 1, force)
+              }
+
+              fun up(x: Double) {
+                  val n = h.size
+                  if (n >= 4) {
+                      val m = ms(); val y = hit(x); var s = 0.0
+                      val v = DoubleArray(4) { w[it] * exp(-3 * (m[it] - y) * (m[it] - y)) }
+                      for (i in 0..3) s += v[i]
+                      for (i in 0..3) w[i] = .9 * v[i] / s + .025
+                  }
+                  key()?.let { k -> t.getOrPut(k) { intArrayOf(1, 1, 1) }[st(x)]++ }
+                  if (n >= 1) sk[streak()][hit(x).toInt()]++
+                  e += .15 * (hit(x) - e)
+                  h.add(x)
+              }
+
+              /** Recebe a faixa lida da tela (mais recente primeiro). Devolve quantas rodadas novas entraram. */
+              fun feed(newestFirst: List<Double>): Int {
+                  if (newestFirst.size < 3) return 0
+                  val c = newestFirst.reversed()
+                  var j = min(h.size, c.size)
+                  while (j > 0 && h.takeLast(j) != c.take(j)) j--
+                  if (h.isNotEmpty() && j < min(3, c.size)) {
+                      miss++
+                      if (miss < 3) return 0
+                      j = 0
+                  }
+                  miss = 0
+                  for (i in j until c.size) up(c[i])
+                  return c.size - j
+              }
+          }
+          XRAYEOF
+          mkdir -p $(dirname app/src/main/java/com/xray/predictor/MainActivity.kt)
+          cat > app/src/main/java/com/xray/predictor/MainActivity.kt <<'XRAYEOF'
+          package com.xray.predictor
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(48, 96, 48, 48); gravity = Gravity.CENTER_HORIZONTAL; setBackgroundColor(0xFF0B100D.toInt()) }
+                  root.addView(TextView(this).apply { text = "X-RAY Preditor"; textSize = 26f; setTextColor(0xFFE8F0EA.toInt()) })
+                  root.addView(TextView(this).apply { text = "1) Permita a sobreposição\n2) Toque em Iniciar e aceite a captura de tela\n3) Abra o Aviator e arraste a bolha para fora da faixa de resultados"; setTextColor(0xFF8AA093.toInt()); setPadding(0, 32, 0, 32) })
+                  root.addView(Button(this).apply {
+                      text = "1. Permitir sobreposição"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "2. Iniciar"
+                      setOnClickListener {
+                          if (!Settings.canDrawOverlays(this@MainActivity)) { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))); return@setOnClickListener }
+                          if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+                          val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                          startActivityForResult(mpm.createScreenCaptureIntent(), 42)
+                      }
+                  })
+                  setContentView(root)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (requestCode == 42 && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, OverlayService::class.java).putExtra("code", resultCode).putExtra("data", data)
+                      startForegroundService(i)
+                      finish()
+                  }
+              }
+          }
+          XRAYEOF
+          mkdir -p $(dirname app/src/main/java/com/xray/predictor/OverlayService.kt)
+          cat > app/src/main/java/com/xray/predictor/OverlayService.kt <<'XRAYEOF'
+          package com.xray.predictor
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.Bitmap
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Build
+          import android.os.Handler
+          import android.os.IBinder
+          import android.os.Looper
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+
+          class OverlayService : Service() {
+              private val ui = Handler(Looper.getMainLooper())
+              private val engine = Engine()
+              private val ocr = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+              private lateinit var wm: WindowManager
+              private lateinit var bubble: LinearLayout
+              private lateinit var lp: WindowManager.LayoutParams
+              private lateinit var sig: TextView
+              private lateinit var info: TextView
+              private lateinit var extra: LinearLayout
+              private var proj: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var sw = 0; private var sh = 0
+              private var top = 0.08f      // início da faixa lida (fração da altura)
+              private var hgt = 0.07f      // altura da faixa
+              private var busy = false
+              private var reads = 0
+              private var lastRaw = ""
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val ch = "xray"
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel(ch, "X-RAY", NotificationManager.IMPORTANCE_LOW))
+                  val n = Notification.Builder(this, ch).setContentTitle("X-RAY Preditor ativo").setSmallIcon(android.R.drawable.ic_menu_view).build()
+                  if (Build.VERSION.SDK_INT >= 29) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION) else startForeground(1, n)
+
+                  val code = intent?.getIntExtra("code", 0) ?: 0
+                  val data: Intent? = if (Build.VERSION.SDK_INT >= 33) intent?.getParcelableExtra("data", Intent::class.java) else @Suppress("DEPRECATION") intent?.getParcelableExtra("data")
+                  if (data == null) { stopSelf(); return START_NOT_STICKY }
+                  proj = (getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager).getMediaProjection(code, data)
+                  proj?.registerCallback(object : MediaProjection.Callback() { override fun onStop() { stopSelf() } }, ui)
+
+                  val dm = resources.displayMetrics
+                  sw = dm.widthPixels; sh = dm.heightPixels
+                  reader = ImageReader.newInstance(sw, sh, PixelFormat.RGBA_8888, 2)
+                  vd = proj?.createVirtualDisplay("xray", sw, sh, dm.densityDpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader!!.surface, null, null)
+                  buildBubble()
+                  ui.postDelayed(loop, 2000)
+                  return START_NOT_STICKY
+              }
+
+              private val loop = object : Runnable { override fun run() { capture(); ui.postDelayed(this, 3000) } }
+
+              private fun capture() {
+                  if (busy) return
+                  val img = reader?.acquireLatestImage() ?: return
+                  val bmp: Bitmap
+                  try {
+                      val p = img.planes[0]
+                      val full = Bitmap.createBitmap(p.rowStride / p.pixelStride, sh, Bitmap.Config.ARGB_8888)
+                      full.copyPixelsFromBuffer(p.buffer)
+                      val y = (sh * top).toInt().coerceIn(0, sh - 2)
+                      val hh = (sh * hgt).toInt().coerceIn(2, sh - y)
+                      bmp = Bitmap.createBitmap(full, 0, y, sw, hh)
+                  } finally { img.close() }
+                  busy = true
+                  ocr.process(InputImage.fromBitmap(bmp, 0)).addOnSuccessListener { t ->
+                      val rx = Regex("""^(\d{1,4})[.,](\d{2})x?$""", RegexOption.IGNORE_CASE)
+                      val els = t.textBlocks.flatMap { it.lines }.flatMap { it.elements }
+                          .filter { rx.matches(it.text.trim()) && it.boundingBox != null }
+                          .sortedWith(compareBy({ it.boundingBox!!.top / 40 }, { it.boundingBox!!.left }))
+                      val vals = els.mapNotNull { it.text.trim().lowercase().removeSuffix("x").replace(',', '.').toDoubleOrNull() }.filter { it >= 1.0 }
+                      lastRaw = vals.take(12).joinToString(" ")
+                      reads++
+                      engine.feed(vals)
+                      render()
+                  }.addOnCompleteListener { busy = false }
+              }
+
+              private fun render() {
+                  val q = engine.pred()
+                  if (q == null) { sig.text = "lendo…"; info.text = "${engine.h.size} rodadas"; return }
+                  sig.text = if (q.go) "ENTRAR" else "AGUARDAR"
+                  sig.setTextColor(if (q.go) 0xFF6DFFA8.toInt() else 0xFFFFC857.toInt())
+                  info.text = "sair ${"%.2f".format(q.co)}x · ${(q.p * 100).toInt()}% ≥2x · força ${q.force}"
+                  (extra.getChildAt(0) as TextView).text = "faixa ${(top * 100).toInt()}%–${((top + hgt) * 100).toInt()}\nlido: $lastRaw\n${engine.h.size} rodadas · $reads leituras"
+              }
+
+              private fun buildBubble() {
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  bubble = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(28, 18, 28, 18)
+                      background = GradientDrawable().apply { cornerRadius = 36f; setColor(0xE60B100D.toInt()); setStroke(2, 0xFF243029.toInt()) }
+                  }
+                  sig = TextView(this).apply { textSize = 20f; setTextColor(0xFFE8F0EA.toInt()); text = "X-RAY"; typeface = android.graphics.Typeface.DEFAULT_BOLD }
+                  info = TextView(this).apply { textSize = 12f; setTextColor(0xFF8AA093.toInt()); text = "iniciando…" }
+                  extra = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+                  extra.addView(TextView(this).apply { textSize = 11f; setTextColor(0xFF8AA093.toInt()) })
+                  val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+                  row.addView(Button(this).apply { text = "▲"; setOnClickListener { top = (top - 0.02f).coerceAtLeast(0f); render() } })
+                  row.addView(Button(this).apply { text = "▼"; setOnClickListener { top = (top + 0.02f).coerceAtMost(0.9f); render() } })
+                  row.addView(Button(this).apply { text = "＋"; setOnClickListener { hgt = (hgt + 0.02f).coerceAtMost(0.4f); render() } })
+                  row.addView(Button(this).apply { text = "－"; setOnClickListener { hgt = (hgt - 0.02f).coerceAtLeast(0.03f); render() } })
+                  row.addView(Button(this).apply { text = "✕"; setOnClickListener { stopSelf() } })
+                  extra.addView(row)
+                  bubble.addView(sig); bubble.addView(info); bubble.addView(extra)
+
+                  lp = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, PixelFormat.TRANSLUCENT)
+                  lp.gravity = Gravity.TOP or Gravity.START; lp.x = 24; lp.y = (sh * 0.55).toInt()
+
+                  var dx = 0f; var dy = 0f; var sx = 0; var sy = 0; var moved = false
+                  bubble.setOnTouchListener { _, e ->
+                      when (e.action) {
+                          MotionEvent.ACTION_DOWN -> { dx = e.rawX; dy = e.rawY; sx = lp.x; sy = lp.y; moved = false }
+                          MotionEvent.ACTION_MOVE -> {
+                              if (Math.abs(e.rawX - dx) > 12 || Math.abs(e.rawY - dy) > 12) moved = true
+                              if (moved) { lp.x = sx + (e.rawX - dx).toInt(); lp.y = sy + (e.rawY - dy).toInt(); wm.updateViewLayout(bubble, lp) }
+                          }
+                          MotionEvent.ACTION_UP -> if (!moved) { extra.visibility = if (extra.visibility == View.GONE) View.VISIBLE else View.GONE; wm.updateViewLayout(bubble, lp) }
+                      }
+                      true
+                  }
+                  wm.addView(bubble, lp)
+              }
+
+              override fun onDestroy() {
+                  ui.removeCallbacksAndMessages(null)
+                  runCatching { wm.removeView(bubble) }
+                  vd?.release(); reader?.close(); proj?.stop()
+                  super.onDestroy()
+              }
+          }
+          XRAYEOF
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: 8.7 }
+      - run: gradle assembleDebug --no-daemon
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ github.run_number }}
+          name: X-RAY APK ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
